@@ -708,6 +708,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Show or hide the window without destroying it.
+    ///
+    /// On platforms with a real "minimize" concept (macOS/Windows/X11) this is a
+    /// no-op by default; the Wayland layer-shell backend overrides it to
+    /// unmap/remap the surface (visibility == mapping for layer surfaces).
+    fn set_visible(&self, _visible: bool) {}
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }

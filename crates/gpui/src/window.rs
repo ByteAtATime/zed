@@ -1878,6 +1878,15 @@ impl Window {
         self.removed = true;
     }
 
+    /// Show or hide this window without closing it.
+    ///
+    /// Hiding keeps the platform window (and its GPU surface) alive; it merely
+    /// unmaps it. This is the layer-shell analogue of minimize, since layer
+    /// surfaces have no native hide/minimize concept — visibility is mapping.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.platform_window.set_visible(visible);
+    }
+
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
         self.focus

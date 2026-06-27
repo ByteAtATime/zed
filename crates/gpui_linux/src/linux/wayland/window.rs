@@ -34,7 +34,8 @@ use gpui::{
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowKind, WindowParams, layer_shell::LayerShellNotSupportedError, px,
+    WindowDecorations, WindowKind, WindowParams, layer_shell::LayerShellNotSupportedError,
+    layer_shell::LayerShellOptions, px,
     size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
@@ -124,6 +125,17 @@ pub struct WaylandWindowState {
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    /// True while the surface has been explicitly unmapped via `set_visible(false)`.
+    /// While set, the render path skips both drawing and committing so the wgpu
+    /// frame present (which re-attaches a buffer) cannot inadvertently remap the
+    /// surface. Cleared by `set_visible(true)`, which recreates the layer-shell
+    /// role and lets the next configure drive a real frame.
+    hidden: bool,
+    /// The layer-shell options captured at creation, replayed by `set_visible`
+    /// to recreate the `zwlr_layer_surface_v1` role on remap. `None` for xdg.
+    layer_shell_options: Option<LayerShellOptions>,
+    /// The output requested at creation, replayed by `set_visible` on remap.
+    target_output: Option<wl_output::WlOutput>,
 }
 
 pub enum WaylandSurfaceState {
@@ -182,7 +194,7 @@ impl WaylandSurfaceState {
             }
 
             return Ok(WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
-                layer_surface,
+                layer_surface: Some(layer_surface),
             }));
         }
 
@@ -243,7 +255,9 @@ pub struct WaylandXdgSurfaceState {
 }
 
 pub struct WaylandLayerSurfaceState {
-    layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    /// The layer-surface role object. `None` while the surface is unmapped
+    /// (`set_visible(false)` destroyed the role); recreated on remap.
+    layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
 }
 
 impl WaylandSurfaceState {
@@ -253,7 +267,9 @@ impl WaylandSurfaceState {
                 xdg_surface.ack_configure(serial);
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
-                layer_surface.ack_configure(serial);
+                if let Some(layer_surface) = layer_surface {
+                    layer_surface.ack_configure(serial);
+                }
             }
         }
     }
@@ -281,7 +297,9 @@ impl WaylandSurfaceState {
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 // cannot set window position of a layer surface
-                layer_surface.set_size(width as u32, height as u32);
+                if let Some(layer_surface) = layer_surface {
+                    layer_surface.set_size(width as u32, height as u32);
+                }
             }
         }
     }
@@ -305,7 +323,9 @@ impl WaylandSurfaceState {
                 xdg_surface.destroy();
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface }) => {
-                layer_surface.destroy();
+                if let Some(layer_surface) = layer_surface {
+                    layer_surface.destroy();
+                }
             }
         }
     }
@@ -330,6 +350,7 @@ impl WaylandWindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
+        target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<Self> {
         let renderer = {
             let raw_window = RawWindow {
@@ -364,6 +385,14 @@ impl WaylandWindowState {
                 .toplevel
                 .set_max_size(max_texture_size, max_texture_size);
         }
+
+        // Capture the layer-shell options at creation so a later remap
+        // (`set_visible(true)`) can recreate the role identically. Only
+        // layer-shell windows carry these; xdg windows stay `None`.
+        let layer_shell_options = match &options.kind {
+            WindowKind::LayerShell(options) => Some(options.clone()),
+            _ => None,
+        };
 
         Ok(Self {
             surface_state,
@@ -400,12 +429,122 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             accesskit_adapter: None,
+            hidden: false,
+            layer_shell_options,
+            target_output,
         })
     }
 
     pub fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+    }
+
+    /// Whether this surface has been explicitly unmapped via `set_visible(false)`.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Unmap the layer surface, keeping the `wl_surface` and its wgpu surface alive.
+    ///
+    /// Destroys the `zwlr_layer_surface_v1` role, attaches a null buffer and commits
+    /// once. The wl_surface itself is left intact so the GPU surface/context can be
+    /// reused on remap. Sets `hidden` so the render path stops drawing and committing
+    /// (otherwise wgpu's per-frame buffer attach would immediately remap it).
+    fn unmap_layer_surface(&mut self) {
+        // Mark hidden FIRST: the render path (`draw`/`completed_frame`) reads
+        // `hidden` to skip buffer attach/commit, so it must see the flag before
+        // we tear the role down. Symmetry with `remap_layer_surface`, which
+        // clears `hidden` and re-arms `force_render_after_recovery`.
+        self.hidden = true;
+        // Drop any pending force-render: there's nothing to paint while unmapped
+        // and remap re-arms this flag itself. Without clearing, a stale flag set
+        // by a prior device-loss/needs-redraw could fire against a null role.
+        self.force_render_after_recovery = false;
+
+        if let WaylandSurfaceState::LayerShell(layer_state) = &mut self.surface_state {
+            if let Some(layer_surface) = layer_state.layer_surface.take() {
+                layer_surface.destroy();
+            }
+        }
+
+        // Null-buffer commit is what actually unmaps the surface on the compositor side.
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+
+        self.renderer_presented = false;
+    }
+
+    /// Remap the layer surface after a previous [`unmap_layer_surface`].
+    ///
+    /// Recreates the `zwlr_layer_surface_v1` role from the stored options and
+    /// re-applies anchor/margin/keyboard-interactivity/size. Configure/close events
+    /// route back to this window automatically because `get_layer_surface` is given
+    /// the same `surface.id()` dispatch data used at creation. Drawing is NOT done
+    /// here: the compositor sends a fresh configure for the new role, which drives
+    /// the frame kick (we re-arm `acknowledged_first_configure` + force a render).
+    fn remap_layer_surface(&mut self) -> anyhow::Result<()> {
+        let Some(options) = self.layer_shell_options.clone() else {
+            // Not a layer-shell window; nothing to remap.
+            return Ok(());
+        };
+        let Some(layer_shell) = self.globals.layer_shell.as_ref() else {
+            anyhow::bail!(
+                "compositor lost the zwlr_layer_shell_v1 global; cannot remap layer surface"
+            );
+        };
+
+        let layer_surface = layer_shell.get_layer_surface(
+            &self.surface,
+            self.target_output.as_ref(),
+            super::layer_shell::wayland_layer(options.layer),
+            options.namespace.clone(),
+            &self.globals.qh,
+            self.surface.id(),
+        );
+
+        // Re-apply the same configuration used at creation. Size comes from the
+        // live bounds so a resize that happened while visible is preserved.
+        let width = f32::from(self.bounds.size.width);
+        let height = f32::from(self.bounds.size.height);
+        layer_surface.set_size(width as u32, height as u32);
+        layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
+        layer_surface.set_keyboard_interactivity(
+            super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
+        );
+        if let Some(margin) = options.margin {
+            layer_surface.set_margin(
+                f32::from(margin.0) as i32,
+                f32::from(margin.1) as i32,
+                f32::from(margin.2) as i32,
+                f32::from(margin.3) as i32,
+            );
+        }
+        if let Some(exclusive_zone) = options.exclusive_zone {
+            layer_surface.set_exclusive_zone(f32::from(exclusive_zone) as i32);
+        }
+        if let Some(exclusive_edge) = options.exclusive_edge {
+            layer_surface.set_exclusive_edge(super::layer_shell::wayland_anchor(exclusive_edge));
+        }
+
+        if let WaylandSurfaceState::LayerShell(layer_state) = &mut self.surface_state {
+            layer_state.layer_surface = Some(layer_surface);
+        }
+
+        self.hidden = false;
+        // The new role has not been configured yet. Re-arming the flag makes the
+        // configure handler treat the next configure as "first" and call frame();
+        // force_render_after_recovery then ensures that frame paints for real.
+        self.acknowledged_first_configure = false;
+        self.force_render_after_recovery = true;
+
+        // Mirror the initial creation path (WaylandWindow::new): a commit after
+        // assigning the role + properties is what solicits the compositor's
+        // initial configure for the new surface. The buffer is still null here
+        // (same as at creation); the configure-driven frame paints the real one.
+        self.surface.commit();
+
+        Ok(())
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -522,7 +661,13 @@ impl WaylandWindow {
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state =
-            WaylandSurfaceState::new(&surface, &globals, &params, parent.clone(), target_output)?;
+            WaylandSurfaceState::new(
+                &surface,
+                &globals,
+                &params,
+                parent.clone(),
+                target_output.clone(),
+            )?;
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
             fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
@@ -546,6 +691,7 @@ impl WaylandWindow {
                 compositor_gpu,
                 params,
                 parent,
+                target_output,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
         });
@@ -1334,6 +1480,29 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn set_visible(&self, visible: bool) {
+        let mut state = self.borrow_mut();
+        // Hide/show via unmap/remap is a layer-shell-only concept. On an XDG
+        // window `unmap_layer_surface` would do a spurious null commit and set
+        // `hidden` permanently (suppressing all future rendering), while
+        // `remap_layer_surface` returns before clearing it — leaving the window
+        // permanently blank. Honor the trait doc and no-op for non-layer windows.
+        // (Unmap/remap are only reachable from here, so this guard makes them
+        // unreachable for XDG.)
+        if state.layer_shell_options.is_none() {
+            return;
+        }
+        if visible {
+            if state.hidden {
+                if let Err(err) = state.remap_layer_surface() {
+                    log::warn!("failed to show layer-shell window: {err}");
+                }
+            }
+        } else if !state.hidden {
+            state.unmap_layer_surface();
+        }
+    }
+
     fn zoom(&self) {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
@@ -1406,6 +1575,12 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
 
+        // Hidden surfaces neither render nor attach a buffer: wgpu's present path
+        // re-attaches a buffer every frame, which would remap the surface.
+        if state.hidden {
+            return;
+        }
+
         if state.renderer.device_lost() {
             let raw_window = RawWindow {
                 window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
@@ -1437,6 +1612,12 @@ impl PlatformWindow for WaylandWindow {
 
     fn completed_frame(&self) {
         let mut state = self.borrow_mut();
+
+        // While hidden we must not commit: a commit (with or without a buffer)
+        // is what maps the surface on the compositor side. See `draw` above.
+        if state.hidden {
+            return;
+        }
 
         // Work around a bug in old versions of wlroots where committing without a buffer attached
         // can cause invalid synchronization that leads to graphical corruption.
